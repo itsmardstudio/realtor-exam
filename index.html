@@ -69,6 +69,15 @@ details p{line-height:1.5;margin:8px 0 0}
 .phasebar{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 14px;font-size:14px;line-height:1.45}
 .phasebar b{color:var(--accent)}
 .learnA{display:block}
+.dtop{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.dstatus{font-weight:800;font-size:15px;padding:7px 14px;border-radius:999px}
+.dstatus.playing{background:#173322;color:var(--good)}
+.dstatus.paused{background:#3a2c10;color:var(--accent)}
+.ddock{position:sticky;bottom:0;margin:0 -20px -20px;padding:12px 20px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,var(--panel) 18px);display:flex;flex-direction:column;gap:10px;z-index:2}
+.dctl{display:grid;grid-template-columns:1fr 1.4fr 1fr;gap:10px}
+.dbtn{border-radius:18px;padding:18px 0;font-size:30px;background:var(--panel2);border:1px solid var(--line);line-height:1}
+.dbtn.main{background:var(--accent);color:#1a1a1a;border:0;font-size:34px}
+.dbtn:disabled{opacity:.35}
 .settings{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;font-size:14px}
 .settings label{display:flex;justify-content:space-between;align-items:center;gap:10px}
 input[type=range]{flex:1;max-width:200px}
@@ -158,13 +167,15 @@ const inCat = x => S.cat<0 || x.c===S.cat;
 // Phase 2 (answer): learned questions are tested; every one gets answered once, then wrong ones repeat.
 let lastN = null;
 const tested = x => Object.prototype.hasOwnProperty.call(S.box, x.n);
-function pickLearn(){
-  const unseen = Q.filter(inCat).filter(x=>!S.seen[x.n]);
+function pickLearn(skip){
+  let unseen = Q.filter(inCat).filter(x=>!S.seen[x.n]);
+  if(skip && skip.size){ const u2 = unseen.filter(x=>!skip.has(x.n)); if(u2.length) unseen = u2; }
   if(!unseen.length) return null;
   return S.order==="rand" ? unseen[Math.floor(Math.random()*unseen.length)] : unseen[0];
 }
-function pickTest(){
-  const pool = Q.filter(inCat).filter(x=>S.seen[x.n] && x.n!==lastN);
+function pickTest(skip){
+  let pool = Q.filter(inCat).filter(x=>S.seen[x.n] && x.n!==lastN);
+  if(skip && skip.size){ const p2 = pool.filter(x=>!skip.has(x.n)); if(p2.length) pool = p2; }
   if(!pool.length) return null;
   const fresh = pool.filter(x=>!tested(x));          // learned but never answered
   if(fresh.length) return fresh[Math.floor(Math.random()*fresh.length)];
@@ -283,9 +294,11 @@ async function say(text){
 // Recorded audio (Anahit). One element, unlocked by the Start tap, so phones keep playing.
 let player = null;
 function unlockPlayer(){ if(!HAS_AUDIO) return; if(!player){ player = new Audio(); player.preload="auto"; } try{ player.src="audio/ans.mp3"; player.volume=0; const p=player.play(); if(p) p.then(()=>{player.pause(); player.volume=1;}).catch(()=>{player.volume=1;}); }catch(e){} }
+let curRes=null;
 function playFile(name){
   return new Promise((res, rej) => {
     if(!player) player = new Audio();
+    curRes = res;
     player.onended = () => res(true);
     player.onerror = () => rej(new Error("audio"));
     player.src = "audio/" + name + ".mp3";
@@ -302,9 +315,11 @@ async function sayClip(name, fallbackText){
   if(name==="ans" && HAS_AUDIO) return;
   await say(fallbackText);
 }
-function stopSpeech(){ speakOn=false; try{ player && player.pause(); }catch(e){} try{ tts && tts.stop(); }catch(e){} try{ speechSynthesis.cancel(); }catch(e){} }
+function stopSpeech(){ speakOn=false; wakeSleepers(); if(curRes){ const r=curRes; curRes=null; r(false); } try{ player && player.pause(); }catch(e){} try{ tts && tts.stop(); }catch(e){} try{ speechSynthesis.cancel(); }catch(e){} }
+const sleepers = new Set();
+function sleep(ms){ return new Promise(r=>{ const f=()=>{ clearTimeout(t); sleepers.delete(f); r(); }; const t=setTimeout(f,ms); sleepers.add(f); }); }
+function wakeSleepers(){ [...sleepers].forEach(f=>f()); }
 let sleepRes=null;
-function sleep(ms){ return new Promise(r=>{ sleepRes=r; setTimeout(r,ms); }); }
 
 let wake=null;
 async function keepAwake(on){
@@ -399,62 +414,136 @@ function renderQuiz(){
   card.append(box, a, el("div","spacer"));
 }
 
-// drive mode: hands-free loop
-let driving=false, cur=null, flagged=false;
+// drive mode: hands-free player with back / pause / next
+// D.hist keeps what was played so ⏮ can go back; each entry remembers if it was a learn or test item.
+const D = {on:false, paused:false, token:0, hist:[], idx:-1, step:0};
+let flagged=false;
+const STEP_TXT = ["Հարց", "Դադար…", "Պատասխան", "Պատասխան", "Հաջորդը…"];
+
 function renderDriveIdle(){
   card.innerHTML=""; card.classList.add("drive");
   const lrn = learnLeft();
   card.append(el("div","phase", lrn ? "Մեքենայում · Սովորելու փուլ" : "Մեքենայում · Պատասխանելու փուլ"),
-    el("div","q", lrn ? "Կկարդացվի հարցը, հետո՝ պատասխանը։ Պարզապես լսիր։"
+    el("div","q", lrn ? "Կկարդացվի հարցը, "+(S.lpause||3)+" վայրկյան դադար, հետո՝ պատասխանը։"
                       : "Կկարդացվի հարցը, "+S.think+" վայրկյան կտրվի մտքում պատասխանելու, հետո կկարդացվի ճիշտ պատասխանը։"),
-    el("div","note", lrn ? "Ամեն լսած հարց նշվում է որպես սովորած։ Երբ բոլորը սովորած լինեն, ռեժիմն ինքնաբերաբար կանցնի պատասխանելուն։"
-                         : "Չհիշեցի՞ր․ հպիր էկրանին ցանկացած տեղ՝ հարցը կկրկնվի ավելի հաճախ։"),
+    el("div","note","⏮ նախորդ հարց · ⏸ դադար · ⏭ հաջորդ հարց։ Աշխատում են նաև հեռախոսի կողպված էկրանից և մեքենայի կոճակներից։"),
     el("div","spacer"));
   const go = el("button","btn acc big full","▶ Սկսել");
-  go.onclick = () => { unlockPlayer(); startDrive(); };
+  go.onclick = () => { unlockPlayer(); driveStart(); };
   const w=el("div","btns"); w.append(go); card.append(w);
 }
-async function startDrive(){
-  driving=true; keepAwake(true);
-  while(driving){
-    const L = pickLearn();
-    const x = L || pickTest(); if(!x){ noneLearned(); break; }
-    const learning = !!L;
-    flagged=false;
-    card.innerHTML=""; card.classList.add("drive");
-    const ph = el("div","phase", learning ? "Սովորիր · Հարց" : "Հարց");
-    card.append(header(x), ph, el("div","q",x.q));
-    const a = answerBlock(x); card.append(a, el("div","spacer"));
-    const w=el("div","btns");
-    const stop=el("button","btn"+(learning?" full":""),"■ Կանգնեցնել");
-    stop.onclick=e=>{ e.stopPropagation(); driving=false; stopSpeech(); sleepRes&&sleepRes(); };
-    let flag=null;
-    if(!learning){
-      flag=el("button","btn bad","✗ Չհիշեցի");
-      flag.onclick=e=>{ e.stopPropagation(); flagged=true; flag.textContent="✓ Նշված է"; };
-      w.append(flag);
-      card.onclick=()=>{ if(driving && !flagged){ flagged=true; flag.textContent="✓ Նշված է"; } };
-    } else card.onclick=null;
-    w.append(stop); card.append(w);
-    try{
-      await sayClip("q"+x.n, "Հարց "+x.n+". "+x.q); if(!driving) break;
-      if(learning){ ph.textContent="…"; await sleep((S.lpause||3)*1000); }
-      else { ph.textContent="Մտածիր…"; await sleep(S.think*1000); }
-      if(!driving) break;
-      ph.textContent="Պատասխան"; a.classList.add("show");
-      await sayClip("ans", "Պատասխան."); if(!driving) break;
-      await sayClip("a"+x.n, x.a); if(!driving) break;
-      await sleep(learning?1500:1200);
-    }catch(e){ if(!driving) break; await sleep(800); }
-    if(!driving) break;
-    if(learning) learn(x); else grade(x, !flagged);
-  }
-  card.onclick=null; keepAwake(false);
-  if(!driving && S.mode==="drive") renderDriveIdle();
+
+function driveCur(){ const r=D.hist[D.idx]; return r ? Object.assign({x:BYN.get(r.n)}, r) : null; }
+
+function drivePickNew(){
+  const skip = new Set(D.hist.slice(-150).map(h=>h.n));   // questions already played or skipped this session
+  const L = pickLearn(skip);
+  const x = L || pickTest(skip);
+  if(!x) return false;
+  D.hist.push({n:x.n, learning:!!L, marked:false, flagged:false});
+  if(D.hist.length>200){ D.hist.shift(); }
+  D.idx = D.hist.length-1; D.step=0; return true;
 }
 
+let ui = {};
+function driveRender(){
+  const r = driveCur(); if(!r) return;
+  const x = r.x;
+  card.innerHTML=""; card.classList.add("drive");
+  const top = el("div","dtop");
+  ui.status = el("div","dstatus"); ui.phase = el("div","phase");
+  top.append(ui.status, ui.phase);
+  const a = answerBlock(x); ui.ans = a;
+  if(D.step>=2 || (r.marked)) a.classList.add("show");
+  card.append(header(x), top, el("div","q",x.q), a, el("div","spacer"));
+
+  const ctr = el("div","dctl");
+  const prev = el("button","dbtn","⏮"), pp = el("button","dbtn main",""), next = el("button","dbtn","⏭");
+  prev.setAttribute("aria-label","Նախորդ"); next.setAttribute("aria-label","Հաջորդ");
+  prev.disabled = D.idx<=0;
+  prev.onclick = e=>{ e.stopPropagation(); drivePrev(); };
+  next.onclick = e=>{ e.stopPropagation(); driveNext(); };
+  pp.onclick = e=>{ e.stopPropagation(); D.paused ? drivePlay() : drivePause(); };
+  ui.pp = pp; ctr.append(prev, pp, next);
+
+  const row = el("div","btns");
+  if(!r.learning){
+    const flag=el("button","btn bad", r.flagged ? "✓ Նշված է" : "✗ Չհիշեցի");
+    flag.onclick=e=>{ e.stopPropagation(); driveFlag(); flag.textContent="✓ Նշված է"; };
+    row.append(flag); ui.flag=flag;
+  }
+  const stop=el("button","btn"+(r.learning?" full":""),"■ Ավարտել");
+  stop.onclick=e=>{ e.stopPropagation(); driveExit(); };
+  row.append(stop);
+  const dock = el("div","ddock"); dock.append(ctr, row);
+  card.append(dock);
+  card.onclick = r.learning ? null : () => { if(D.on){ driveFlag(); if(ui.flag) ui.flag.textContent="✓ Նշված է"; } };
+  driveStatus();
+}
+function driveStatus(){
+  if(!ui.status) return;
+  const r = driveCur();
+  ui.status.className = "dstatus " + (D.paused ? "paused" : "playing");
+  ui.status.textContent = D.paused ? "⏸ Դադար" : "▶ Միացված է";
+  ui.phase.textContent = (r && r.learning ? "Սովորիր · " : "") + (STEP_TXT[D.step]||"");
+  if(ui.pp) ui.pp.textContent = D.paused ? "▶" : "⏸";
+  try{ navigator.mediaSession.playbackState = D.paused ? "paused" : "playing"; }catch(e){}
+}
+function driveFlag(){ const r=D.hist[D.idx]; if(!r || r.learning) return; r.flagged=true; if(r.marked){ grade(BYN.get(r.n), false); } }
+
+async function driveRun(tok){
+  const r = D.hist[D.idx]; const x = BYN.get(r.n);
+  const alive = () => D.on && !D.paused && tok===D.token;
+  try{ navigator.mediaSession.metadata = new MediaMetadata({title:"Հարց "+x.n, artist:"Ռիելթորի քննություն", album:CSHORT[x.c]}); }catch(e){}
+  while(alive() && D.step<5){
+    driveStatus();
+    try{
+      if(D.step===0){ await sayClip("q"+x.n, "Հարց "+x.n+". "+x.q); }
+      else if(D.step===1){ await sleep(r.learning ? (S.lpause||3)*1000 : S.think*1000); }
+      else if(D.step===2){ ui.ans && ui.ans.classList.add("show"); await sayClip("ans","Պատասխան."); }
+      else if(D.step===3){ await sayClip("a"+x.n, x.a); }
+      else if(D.step===4){ await sleep(r.learning?1500:1200); }
+    }catch(e){ if(!alive()) return; await sleep(600); }
+    if(!alive()) return;
+    D.step++;
+  }
+  if(!alive()) return;
+  if(!r.marked){ r.marked=true; if(r.learning) learn(x); else grade(x, !r.flagged); }
+  driveNext(true);
+}
+
+function driveGo(){ const tok = ++D.token; D.paused=false; stopSpeech(); driveRender(); driveRun(tok); }
+function driveStart(){
+  D.on=true; D.paused=false; keepAwake(true);
+  try{
+    navigator.mediaSession.setActionHandler("play", ()=>drivePlay());
+    navigator.mediaSession.setActionHandler("pause", ()=>drivePause());
+    navigator.mediaSession.setActionHandler("nexttrack", ()=>driveNext());
+    navigator.mediaSession.setActionHandler("previoustrack", ()=>drivePrev());
+  }catch(e){}
+  if(D.idx<0 || D.idx>=D.hist.length || D.hist[D.idx].marked){ if(!drivePickNew()){ noneLearned(); return; } }
+  driveGo();
+  try{ card.scrollIntoView({behavior:"smooth", block:"start"}); }catch(e){}
+}
+function driveNext(auto){
+  if(!D.on) return;
+  if(D.idx < D.hist.length-1){ D.idx++; D.step=0; }
+  else if(!drivePickNew()){ D.on=false; stopSpeech(); keepAwake(false); noneLearned(); return; }
+  D.step=0; driveGo();
+}
+function drivePrev(){
+  if(!D.on) return;
+  const r = D.hist[D.idx];
+  // within the first moments of a question, ⏮ goes to the previous one; otherwise it restarts this one
+  if(D.idx>0 && (D.step===0)){ D.idx--; }
+  D.step=0; driveGo();
+}
+function drivePause(){ if(!D.on || D.paused) return; D.paused=true; D.token++; stopSpeech(); if(D.step===1||D.step===4) {} driveStatus(); }
+function drivePlay(){ if(!D.on) { driveStart(); return; } if(!D.paused) return; D.paused=false; const tok=++D.token; driveStatus(); unlockPlayer(); driveRun(tok); }
+function driveExit(){ D.on=false; D.paused=false; D.token++; stopSpeech(); keepAwake(false); card.onclick=null; try{ navigator.mediaSession.playbackState="none"; }catch(e){} renderDriveIdle(); }
+
 function render(){
-  driving=false; stopSpeech(); card.onclick=null;
+  D.on=false; D.paused=false; D.token++; stopSpeech(); card.onclick=null;
   document.querySelectorAll(".mode").forEach(b=>b.classList.toggle("on", b.dataset.mode===S.mode));
   $("driveNote").classList.toggle("hidden", S.mode!=="drive");
   if(S.mode==="drive") renderDriveIdle();
